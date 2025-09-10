@@ -1,0 +1,125 @@
+version: '3.8'
+
+services:
+  # API Gateway - 入口服務
+  api-gateway:
+    build:
+      context: .
+      dockerfile: Dockerfile.api-gateway
+    ports:
+      - "8000:8000"
+    environment:
+      - GIN_MODE=release
+      - TASK_MANAGER_URL=http://task-manager:8001
+      - IMAGE_PROCESSOR_URL=http://image-processor:8002
+      - VIDEO_GENERATOR_URL=http://video-generator:8003
+      - SUBTITLE_PROCESSOR_URL=http://subtitle-processor:8004
+      - FILE_MANAGER_URL=http://file-manager:8005
+      - EXTERNAL_API_PROXY_URL=http://external-api-proxy:8006
+      - NOTIFICATION_SERVICE_URL=http://notification-service:8007
+    volumes:
+      - ./temp:/app/temp
+    depends_on:
+      - task-manager
+      - image-processor
+      - video-generator
+      - subtitle-processor
+      - file-manager
+      - external-api-proxy
+      - notification-service
+    restart: unless-stopped
+
+  # 任務管理服務
+  task-manager:
+    build:
+      context: .
+      dockerfile: Dockerfile.task-manager
+    ports:
+      - "8001:8001"
+    environment:
+      - GIN_MODE=release
+    volumes:
+      - ./temp:/app/temp
+    restart: unless-stopped
+
+  # 圖片處理服務
+  image-processor:
+    build:
+      context: .
+      dockerfile: Dockerfile.image-processor
+    ports:
+      - "8002:8002"
+    environment:
+      - GIN_MODE=release
+    volumes:
+      - ./temp:/app/temp
+    restart: unless-stopped
+
+  # 影片生成服務
+  video-generator:
+    build:
+      context: .
+      dockerfile: Dockerfile.video-generator
+    ports:
+      - "8003:8003"
+    environment:
+      - GIN_MODE=release
+    volumes:
+      - ./temp:/app/temp
+    restart: unless-stopped
+
+  # 字幕處理服務
+  subtitle-processor:
+    build:
+      context: .
+      dockerfile: Dockerfile.subtitle-processor
+    ports:
+      - "8004:8004"
+    environment:
+      - GIN_MODE=release
+    volumes:
+      - ./temp:/app/temp
+    restart: unless-stopped
+
+  # 文件管理服務
+  file-manager:
+    build:
+      context: .
+      dockerfile: Dockerfile.file-manager
+    ports:
+      - "8005:8005"
+    environment:
+      - GIN_MODE=release
+    volumes:
+      - ./temp:/app/temp
+    restart: unless-stopped
+
+  # 外部API代理服務
+  external-api-proxy:
+    build:
+      context: .
+      dockerfile: Dockerfile.external-api-proxy
+    ports:
+      - "8006:8006"
+    environment:
+      - GIN_MODE=release
+    restart: unless-stopped
+
+  # 通知服務
+  notification-service:
+    build:
+      context: .
+      dockerfile: Dockerfile.notification-service
+    ports:
+      - "8007:8007"
+    environment:
+      - GIN_MODE=release
+    restart: unless-stopped
+
+volumes:
+  temp_data:
+    driver: local
+
+networks:
+  default:
+    driver: bridge
