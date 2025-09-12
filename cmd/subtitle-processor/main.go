@@ -1,12 +1,14 @@
 package main
 
 import (
+	"encoding/json"
 	"fmt"
 	"log"
 	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 
@@ -21,6 +23,8 @@ type SubtitleJob struct {
 	Position     string    `json:"position"`
 	FontSize     int       `json:"font_size"`
 	FontColor    string    `json:"font_color"`
+	ChineseFont  string    `json:"chinese_font"`
+	EnglishFont  string    `json:"english_font"`
 	Status       string    `json:"status"`
 	OutputPath   string    `json:"output_path"`
 	CreatedAt    time.Time `json:"created_at"`
@@ -54,8 +58,8 @@ func main() {
 	r.POST("/create-video", createVideoHandler)
 	r.GET("/jobs/:id", getJobHandler)
 
-	log.Println("Subtitle Processor starting on :8004")
-	log.Fatal(r.Run(":8004"))
+	log.Println("Subtitle Processor starting on :9002")
+	log.Fatal(r.Run(":9002"))
 }
 
 func addSubtitleHandler(c *gin.Context) {
@@ -65,6 +69,8 @@ func addSubtitleHandler(c *gin.Context) {
 		Position     string `json:"position"`
 		FontSize     int    `json:"font_size"`
 		FontColor    string `json:"font_color"`
+		ChineseFont  string `json:"chinese_font"`
+		EnglishFont  string `json:"english_font"`
 	}
 
 	if err := c.ShouldBindJSON(&req); err != nil {
@@ -82,6 +88,12 @@ func addSubtitleHandler(c *gin.Context) {
 	if req.FontColor == "" {
 		req.FontColor = "white"
 	}
+	if req.ChineseFont == "" {
+		req.ChineseFont = "Microsoft JhengHei"
+	}
+	if req.EnglishFont == "" {
+		req.EnglishFont = "Arial"
+	}
 
 	job := &SubtitleJob{
 		ID:           uuid.New().String(),
@@ -90,6 +102,8 @@ func addSubtitleHandler(c *gin.Context) {
 		Position:     req.Position,
 		FontSize:     req.FontSize,
 		FontColor:    req.FontColor,
+		ChineseFont:  req.ChineseFont,
+		EnglishFont:  req.EnglishFont,
 		Status:       "processing",
 		CreatedAt:    time.Now(),
 		ExpiresAt:    time.Now().Add(30 * time.Minute), // 30分鐘後過期
@@ -113,7 +127,10 @@ func createVideoHandler(c *gin.Context) {
 		Position     string `json:"position"`
 		FontSize     int    `json:"font_size"`
 		FontColor    string `json:"font_color"`
+		ChineseFont  string `json:"chinese_font"`
+		EnglishFont  string `json:"english_font"`
 		Duration     int    `json:"duration"`
+		AspectRatio  string `json:"aspect_ratio"`
 	}
 
 	if err := c.ShouldBindJSON(&req); err != nil {
@@ -131,8 +148,32 @@ func createVideoHandler(c *gin.Context) {
 	if req.FontColor == "" {
 		req.FontColor = "white"
 	}
+	if req.ChineseFont == "" {
+		req.ChineseFont = "Microsoft JhengHei"
+	}
+	if req.EnglishFont == "" {
+		req.EnglishFont = "Arial"
+	}
 	if req.Duration == 0 {
 		req.Duration = 5
+	}
+
+	// 設置默認aspect_ratio - 根據圖片尺寸自動判斷
+	if req.AspectRatio == "" {
+		// 嘗試獲取圖片尺寸來自動判斷比例
+		if width, height, err := getImageDimensions(req.ImagePath); err == nil {
+			if height > width {
+				req.AspectRatio = "9:16" // 豎圖使用豎屏比例
+			} else if width > height {
+				req.AspectRatio = "16:9" // 橫圖使用橫屏比例
+			} else {
+				req.AspectRatio = "1:1" // 正方形圖片使用1:1比例
+			}
+			log.Printf("Auto-detected aspect ratio %s for image %dx%d", req.AspectRatio, width, height)
+		} else {
+			req.AspectRatio = "16:9" // 默認橫屏
+			log.Printf("Failed to detect image dimensions, using default 16:9: %v", err)
+		}
 	}
 
 	job := &SubtitleJob{
@@ -142,6 +183,8 @@ func createVideoHandler(c *gin.Context) {
 		Position:     req.Position,
 		FontSize:     req.FontSize,
 		FontColor:    req.FontColor,
+		ChineseFont:  req.ChineseFont,
+		EnglishFont:  req.EnglishFont,
 		Status:       "processing",
 		CreatedAt:    time.Now(),
 		ExpiresAt:    time.Now().Add(30 * time.Minute),
@@ -150,7 +193,7 @@ func createVideoHandler(c *gin.Context) {
 	store.jobs.Store(job.ID, job)
 
 	// 異步處理影片創建
-	go processVideoCreation(job, req.Duration)
+	go processVideoCreation(job, req.Duration, req.AspectRatio)
 
 	c.JSON(http.StatusAccepted, gin.H{
 		"job_id": job.ID,
@@ -182,7 +225,7 @@ func processSubtitleAddition(job *SubtitleJob) {
 	// 模擬FFmpeg字幕添加
 	outputPath := filepath.Join("./temp/subtitled", fmt.Sprintf("%s_subtitled.mp4", job.ID))
 
-	if err := addSubtitleWithFFmpeg(job.VideoURL, job.SubtitleText, job.Position, job.FontSize, job.FontColor, outputPath); err != nil {
+	if err := addSubtitleWithFFmpegAdvanced(job.VideoURL, job.SubtitleText, job.Position, job.FontSize, job.FontColor, job.ChineseFont, job.EnglishFont, outputPath); err != nil {
 		job.Status = "failed"
 		store.jobs.Store(job.ID, job)
 		log.Printf("FFmpeg subtitle addition failed for job %s: %v", job.ID, err)
@@ -195,7 +238,7 @@ func processSubtitleAddition(job *SubtitleJob) {
 	log.Printf("Subtitle addition completed for job %s", job.ID)
 }
 
-func processVideoCreation(job *SubtitleJob, duration int) {
+func processVideoCreation(job *SubtitleJob, duration int, aspectRatio string) {
 	defer func() {
 		if r := recover(); r != nil {
 			job.Status = "failed"
@@ -207,7 +250,9 @@ func processVideoCreation(job *SubtitleJob, duration int) {
 	// 模擬從圖片創建影片並添加字幕
 	outputPath := filepath.Join("./temp/subtitled", fmt.Sprintf("%s_video.mp4", job.ID))
 
-	if err := createVideoFromImageWithSubtitle(job.VideoURL, job.SubtitleText, job.Position, job.FontSize, job.FontColor, duration, outputPath); err != nil {
+	// 創建帶字幕的影片
+	err := createVideoFromImageWithSubtitleAdvanced(job.VideoURL, job.SubtitleText, job.Position, job.FontSize, job.FontColor, job.ChineseFont, job.EnglishFont, duration, aspectRatio, outputPath)
+	if err != nil {
 		job.Status = "failed"
 		store.jobs.Store(job.ID, job)
 		log.Printf("Video creation failed for job %s: %v", job.ID, err)
@@ -221,41 +266,262 @@ func processVideoCreation(job *SubtitleJob, duration int) {
 }
 
 func addSubtitleWithFFmpeg(videoPath, subtitleText, position string, fontSize int, fontColor, outputPath string) error {
-	// 模擬FFmpeg命令執行
-	// 實際命令類似：ffmpeg -i input.mp4 -vf "drawtext=text='Hello':fontcolor=white:fontsize=24:x=(w-text_w)/2:y=h-th-10" output.mp4
+	return addSubtitleWithFFmpegAdvanced(videoPath, subtitleText, position, fontSize, fontColor, "Microsoft JhengHei", "Arial", outputPath)
+}
 
-	log.Printf("Simulating FFmpeg subtitle addition: %s -> %s", videoPath, outputPath)
-	log.Printf("Subtitle: '%s', Position: %s, FontSize: %d, Color: %s", subtitleText, position, fontSize, fontColor)
-
-	// 模擬處理時間
-	time.Sleep(2 * time.Second)
-
-	// 創建模擬輸出文件
-	mockContent := fmt.Sprintf("Mock subtitled video: %s with subtitle: %s", videoPath, subtitleText)
-	if err := os.WriteFile(outputPath, []byte(mockContent), 0644); err != nil {
-		return fmt.Errorf("failed to create output file: %v", err)
+func addSubtitleWithFFmpegAdvanced(videoPath, subtitleText, position string, fontSize int, fontColor, chineseFont, englishFont, outputPath string) error {
+	// Get video duration first
+	videoDuration, err := getVideoDuration(videoPath)
+	if err != nil {
+		log.Printf("Failed to get video duration, using default 5 seconds: %v", err)
+		videoDuration = 5 // default to 5 seconds
 	}
-
+	// Create SRT subtitle file with proper UTF-8 encoding
+	srtFile := filepath.Join("temp", fmt.Sprintf("%s_subtitle.srt", filepath.Base(outputPath)))
+	
+	// Ensure temp directory exists
+	os.MkdirAll("temp", 0755)
+	
+	// Create SRT content with proper format based on actual video duration
+	// SRT format: sequence number, time range, subtitle text, blank line
+	endTime := formatSRTTime(videoDuration)
+	srtContent := fmt.Sprintf("1\n00:00:00,000 --> %s\n%s\n\n", endTime, subtitleText)
+	
+	// Write SRT file with UTF-8 BOM for proper encoding recognition
+	// UTF-8 BOM: 0xEF, 0xBB, 0xBF
+	utf8BOM := []byte{0xEF, 0xBB, 0xBF}
+	srtBytes := append(utf8BOM, []byte(srtContent)...)
+	if err = os.WriteFile(srtFile, srtBytes, 0644); err != nil {
+		return fmt.Errorf("failed to create SRT file: %v", err)
+	}
+	
+	// Log SRT file creation for debugging
+	log.Printf("Created SRT file: %s", srtFile)
+	log.Printf("SRT content: %s", srtContent)
+	defer os.Remove(srtFile) // Clean up temporary file
+	
+	// Try different font paths based on font names
+	fontPaths := []string{
+		// Chinese fonts
+		fmt.Sprintf("C:/Windows/Fonts/%s.ttc", strings.ReplaceAll(strings.ToLower(chineseFont), " ", "")),
+		fmt.Sprintf("C:/Windows/Fonts/%s.ttf", strings.ReplaceAll(strings.ToLower(chineseFont), " ", "")),
+		// English fonts
+		fmt.Sprintf("C:/Windows/Fonts/%s.ttf", strings.ReplaceAll(strings.ToLower(englishFont), " ", "")),
+		fmt.Sprintf("C:/Windows/Fonts/%s.ttc", strings.ReplaceAll(strings.ToLower(englishFont), " ", "")),
+		// Fallback fonts
+		"C:/Windows/Fonts/msjh.ttc",     // Microsoft JhengHei (Windows)
+		"C:/Windows/Fonts/simhei.ttf",   // SimHei (Windows)
+		"C:/Windows/Fonts/simsun.ttc",   // SimSun (Windows)
+		"C:/Windows/Fonts/arial.ttf",    // Arial fallback
+	}
+	
+	var fontPath string
+	for _, path := range fontPaths {
+		if _, err := os.Stat(path); err == nil {
+			fontPath = path
+			break
+		}
+	}
+	
+	// Convert Windows path to Unix-style path for FFmpeg
+	// FFmpeg on Windows prefers forward slashes
+	srtFileForFFmpeg := strings.ReplaceAll(srtFile, "\\", "/")
+	
+	// Use subtitles filter with SRT file and explicit UTF-8 encoding
+	// Add charenc parameter to explicitly specify UTF-8 encoding
+	var subtitlesFilter string
+	if fontPath != "" {
+		// Use specific font file for Chinese character support with UTF-8 encoding
+		subtitlesFilter = fmt.Sprintf("subtitles='%s':charenc=UTF-8:force_style='FontName=Microsoft JhengHei,FontSize=32,PrimaryColour=&Hffffff,OutlineColour=&H000000,Outline=2'", srtFileForFFmpeg)
+	} else {
+		// Use default system font with UTF-8 encoding
+		subtitlesFilter = fmt.Sprintf("subtitles='%s':charenc=UTF-8:force_style='FontSize=32,PrimaryColour=&Hffffff,OutlineColour=&H000000,Outline=2'", srtFileForFFmpeg)
+	}
+	
+	cmd := exec.Command("ffmpeg",
+		"-y", // overwrite output file
+		"-i", videoPath,
+		"-vf", subtitlesFilter,
+		"-c:v", "libx264", // video codec
+		"-crf", "20", // constant rate factor
+		"-preset", "medium", // encoding preset
+		"-pix_fmt", "yuv420p", // pixel format for compatibility
+		"-c:a", "copy", // copy audio stream if exists
+		outputPath)
+	
+	log.Printf("Executing FFmpeg SRT subtitle command: %s", cmd.String())
+	log.Printf("Original subtitle text: %s", subtitleText)
+	log.Printf("Using font: %s", fontPath)
+	log.Printf("SRT file: %s", srtFile)
+	log.Printf("SRT content: %s", srtContent)
+	
+	// Execute command
+	output, err := cmd.CombinedOutput()
+	if err != nil {
+		log.Printf("FFmpeg SRT subtitle command failed: %v", err)
+		log.Printf("FFmpeg SRT subtitle output: %s", string(output))
+		return fmt.Errorf("FFmpeg SRT subtitle error: %v, output: %s", err, string(output))
+	}
+	
+	log.Printf("SRT subtitled video generated successfully: %s", outputPath)
 	return nil
 }
 
 func createVideoFromImageWithSubtitle(imagePath, subtitleText, position string, fontSize int, fontColor string, duration int, outputPath string) error {
-	// 模擬從圖片創建影片並添加字幕的FFmpeg命令
-	// 實際命令類似：ffmpeg -loop 1 -i image.jpg -t 5 -vf "drawtext=text='Hello':fontcolor=white:fontsize=24:x=(w-text_w)/2:y=h-th-10" output.mp4
+	return createVideoFromImageWithSubtitleAdvanced(imagePath, subtitleText, position, fontSize, fontColor, "Microsoft JhengHei", "Arial", duration, "16:9", outputPath)
+}
 
-	log.Printf("Simulating video creation from image: %s -> %s", imagePath, outputPath)
-	log.Printf("Duration: %ds, Subtitle: '%s', Position: %s, FontSize: %d, Color: %s", duration, subtitleText, position, fontSize, fontColor)
-
-	// 模擬處理時間
-	time.Sleep(3 * time.Second)
-
-	// 創建模擬輸出文件
-	mockContent := fmt.Sprintf("Mock video from image: %s, duration: %ds, subtitle: %s", imagePath, duration, subtitleText)
-	if err := os.WriteFile(outputPath, []byte(mockContent), 0644); err != nil {
-		return fmt.Errorf("failed to create output file: %v", err)
+func createVideoFromImageWithSubtitleAdvanced(imagePath, subtitleText, position string, fontSize int, fontColor, chineseFont, englishFont string, duration int, aspectRatio, outputPath string) error {
+	// Step 1: Create video from image
+	tempVideoPath := filepath.Join("temp", fmt.Sprintf("%s_temp_video.mp4", filepath.Base(outputPath)))
+	
+	// Get image dimensions first
+	width, height, err := getImageDimensions(imagePath)
+	if err != nil {
+		return fmt.Errorf("failed to get image dimensions: %v", err)
 	}
-
+	
+	log.Printf("Original image dimensions: %dx%d", width, height)
+	
+	// Calculate target dimensions based on aspect ratio
+	targetWidth, targetHeight := calculateTargetDimensions(width, height, aspectRatio)
+	log.Printf("Target dimensions for %s: %dx%d", aspectRatio, targetWidth, targetHeight)
+	
+	// Create video filter for scaling and padding
+	videoFilter := fmt.Sprintf("scale=%d:%d:force_original_aspect_ratio=decrease,pad=%d:%d:(ow-iw)/2:(oh-ih)/2:black", 
+		targetWidth, targetHeight, targetWidth, targetHeight)
+	
+	// FFmpeg command to create video from image with aspect ratio adjustment
+	cmd := exec.Command("ffmpeg", 
+		"-y", // overwrite output file
+		"-loop", "1",
+		"-i", imagePath,
+		"-vf", videoFilter, // apply video filter for aspect ratio
+		"-t", fmt.Sprintf("%d", duration), // duration in seconds
+		"-pix_fmt", "yuv420p",
+		"-r", "30", // 30 fps
+		"-crf", "20", // constant rate factor for quality
+		"-preset", "medium", // encoding preset
+		tempVideoPath)
+	
+	log.Printf("Executing FFmpeg video creation command: %s", cmd.String())
+	
+	// Execute video creation command
+	output, err := cmd.CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("FFmpeg video creation error: %v, output: %s", err, string(output))
+	}
+	
+	log.Printf("Video created successfully: %s with dimensions %dx%d", tempVideoPath, width, height)
+	defer os.Remove(tempVideoPath) // Clean up temporary video file
+	
+	// Step 2: Add subtitles to the video
+	err = addSubtitleWithFFmpegAdvanced(tempVideoPath, subtitleText, position, fontSize, fontColor, chineseFont, englishFont, outputPath)
+	if err != nil {
+		return fmt.Errorf("failed to add subtitles: %v", err)
+	}
+	
+	log.Printf("Video with subtitles created successfully: %s", outputPath)
 	return nil
+}
+
+// calculateTargetDimensions calculates target video dimensions based on aspect ratio
+func calculateTargetDimensions(originalWidth, originalHeight int, aspectRatio string) (int, int) {
+	var targetWidth, targetHeight int
+	
+	switch aspectRatio {
+	case "16:9":
+		targetWidth, targetHeight = 1920, 1080
+	case "9:16":
+		targetWidth, targetHeight = 1080, 1920
+	case "1:1":
+		targetWidth, targetHeight = 1080, 1080
+	case "4:3":
+		targetWidth, targetHeight = 1440, 1080
+	case "3:4":
+		targetWidth, targetHeight = 1080, 1440
+	default:
+		// Default to 16:9 if unknown aspect ratio
+		targetWidth, targetHeight = 1920, 1080
+		log.Printf("Unknown aspect ratio %s, defaulting to 16:9", aspectRatio)
+	}
+	
+	return targetWidth, targetHeight
+}
+
+// getVideoDuration uses FFprobe to get video duration in seconds
+func getVideoDuration(videoPath string) (int, error) {
+	cmd := exec.Command("ffprobe", 
+		"-v", "quiet",
+		"-print_format", "json",
+		"-show_format",
+		videoPath)
+	
+	output, err := cmd.Output()
+	if err != nil {
+		return 0, fmt.Errorf("ffprobe error: %v", err)
+	}
+	
+	var result struct {
+		Format struct {
+			Duration string `json:"duration"`
+		} `json:"format"`
+	}
+	
+	if err := json.Unmarshal(output, &result); err != nil {
+		return 0, fmt.Errorf("failed to parse ffprobe output: %v", err)
+	}
+	
+	if result.Format.Duration == "" {
+		return 0, fmt.Errorf("no duration found in video")
+	}
+	
+	// Parse duration as float and convert to int seconds
+	var duration float64
+	if _, err := fmt.Sscanf(result.Format.Duration, "%f", &duration); err != nil {
+		return 0, fmt.Errorf("failed to parse duration: %v", err)
+	}
+	
+	return int(duration), nil
+}
+
+// formatSRTTime formats seconds to SRT time format (HH:MM:SS,mmm)
+func formatSRTTime(seconds int) string {
+	hours := seconds / 3600
+	minutes := (seconds % 3600) / 60
+	secs := seconds % 60
+	return fmt.Sprintf("%02d:%02d:%02d,000", hours, minutes, secs)
+}
+
+// getImageDimensions uses FFprobe to get image dimensions
+func getImageDimensions(imagePath string) (int, int, error) {
+	cmd := exec.Command("ffprobe", 
+		"-v", "quiet",
+		"-print_format", "json",
+		"-show_streams",
+		imagePath)
+	
+	output, err := cmd.Output()
+	if err != nil {
+		return 0, 0, fmt.Errorf("ffprobe error: %v", err)
+	}
+	
+	var result struct {
+		Streams []struct {
+			Width  int `json:"width"`
+			Height int `json:"height"`
+		} `json:"streams"`
+	}
+	
+	if err := json.Unmarshal(output, &result); err != nil {
+		return 0, 0, fmt.Errorf("failed to parse ffprobe output: %v", err)
+	}
+	
+	if len(result.Streams) == 0 {
+		return 0, 0, fmt.Errorf("no streams found in image")
+	}
+	
+	return result.Streams[0].Width, result.Streams[0].Height, nil
 }
 
 // 實際的FFmpeg命令執行函數（供參考）

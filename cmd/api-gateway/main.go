@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -10,9 +11,10 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/gin-gonic/gin"
-	"github.com/google/uuid"
 )
 
 func main() {
@@ -34,14 +36,61 @@ func main() {
 		v1.GET("/download/:taskId", downloadHandler)
 		v1.POST("/test/simple-video", simpleVideoHandler)
 		v1.POST("/test/test-video", testVideoHandler)
+		v1.POST("/external-request", externalVideoRequestHandler)
+		v1.GET("/external-request/:id/status", getTaskStatusHandler)
 	}
+
+	// Direct subtitle processing endpoint
+	r.POST("/add-subtitle", addSubtitleHandler)
 
 	log.Println("API Gateway starting on :8000")
 	log.Fatal(r.Run(":8000"))
 }
 
+type VideoRequest struct {
+	ImagePath    string `json:"image_path"`
+	SubtitleText string `json:"subtitle_text"`
+}
+
 func generateVideoHandler(c *gin.Context) {
-	c.JSON(http.StatusOK, gin.H{"message": "Generate video endpoint"})
+	var req VideoRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+
+	// Call Video Generator service
+	videoGenReq := map[string]interface{}{
+		"image_path": req.ImagePath,
+		"prompt":     req.SubtitleText,
+	}
+
+	reqBody, _ := json.Marshal(videoGenReq)
+	resp, err := http.Post("http://localhost:8003/generate-from-image", "application/json", bytes.NewBuffer(reqBody))
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to call video generator: " + err.Error()})
+		return
+	}
+	defer resp.Body.Close()
+
+	var result map[string]interface{}
+	if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to decode response: " + err.Error()})
+		return
+	}
+
+	if resp.StatusCode != http.StatusOK {
+		c.JSON(resp.StatusCode, gin.H{"error": "Video generator error: " + fmt.Sprintf("%v", result)})
+		return
+	}
+
+	// Return the response from Video Generator
+	c.JSON(http.StatusOK, gin.H{
+		"message":      "Video generation started",
+		"job_id":       result["job_id"],
+		"status":       result["status"],
+		"download_url": fmt.Sprintf("http://localhost:8003/download/%s", result["job_id"]),
+	})
 }
 
 func getStatusHandler(c *gin.Context) {
@@ -89,45 +138,37 @@ func simpleVideoHandler(c *gin.Context) {
 		return
 	}
 
-	// Generate task ID
-	taskID := uuid.New().String()
+	// Call Video Generator service for simple video generation
+	simpleVideoReq := map[string]interface{}{
+		"image_path": req.ImageURL,
+		"prompt":     req.SubtitleText,
+	}
 
-	// Create temp directories if they don't exist
-	createTempDirs()
-
-	// Step 1: Download image
-	imagePath, err := downloadImage(req.ImageURL, taskID)
+	reqBody, _ := json.Marshal(simpleVideoReq)
+	resp, err := http.Post("http://localhost:8003/generate-from-image", "application/json", bytes.NewBuffer(reqBody))
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to download image: " + err.Error()})
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to call video generator: " + err.Error()})
+		return
+	}
+	defer resp.Body.Close()
+
+	var result map[string]interface{}
+	if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to decode response: " + err.Error()})
 		return
 	}
 
-	// Step 2: Process image (call image processor service)
-	processedImagePath, err := processImage(imagePath, taskID)
-	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to process image: " + err.Error()})
+	if resp.StatusCode != http.StatusOK {
+		c.JSON(resp.StatusCode, gin.H{"error": "Video generator error: " + fmt.Sprintf("%v", result)})
 		return
 	}
 
-	// Step 3: Generate video (call video generator service)
-	videoPath, err := generateVideo(processedImagePath, taskID)
-	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to generate video: " + err.Error()})
-		return
-	}
-
-	// Step 4: Add subtitles (call subtitle processor service)
-	subtitledVideoPath, err := addSubtitles(videoPath, req.SubtitleText, taskID)
-	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to add subtitles: " + err.Error()})
-		return
-	}
-
+	// Return the response from Video Generator
 	c.JSON(http.StatusOK, gin.H{
-		"message":              "Video generated successfully",
-		"task_id":              taskID,
-		"subtitled_video_path": subtitledVideoPath,
-		"download_url":         fmt.Sprintf("http://localhost:8000/api/v1/download/%s", taskID),
+		"message":      "Video generation started",
+		"job_id":       result["job_id"],
+		"status":       result["status"],
+		"download_url": fmt.Sprintf("http://localhost:8003/download/%s", result["job_id"]),
 	})
 }
 
@@ -139,6 +180,8 @@ func createTempDirs() {
 }
 
 func downloadImage(imageURL, taskID string) (string, error) {
+	log.Printf("Downloading image for task %s from URL: %s", taskID, imageURL)
+	
 	// Check if it's a local file path (starts with file:// or is an absolute path)
 	if strings.HasPrefix(imageURL, "file://") {
 		// Remove file:// prefix and handle local file
@@ -149,36 +192,45 @@ func downloadImage(imageURL, taskID string) (string, error) {
 		}
 		// Convert forward slashes to backslashes for Windows
 		localPath = filepath.FromSlash(localPath)
+		log.Printf("Processing local file: %s", localPath)
 		return copyLocalImage(localPath, taskID)
 	} else if filepath.IsAbs(imageURL) {
 		// Direct absolute path
+		log.Printf("Processing absolute path: %s", imageURL)
 		return copyLocalImage(imageURL, taskID)
 	}
 
 	// Handle HTTP/HTTPS URLs
+	log.Printf("Downloading from HTTP/HTTPS URL: %s", imageURL)
 	resp, err := http.Get(imageURL)
 	if err != nil {
+		log.Printf("Failed to download image from %s: %v", imageURL, err)
 		return "", err
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
+		log.Printf("HTTP download failed with status %d for URL: %s", resp.StatusCode, imageURL)
 		return "", fmt.Errorf("failed to download image: status %d", resp.StatusCode)
 	}
 
 	// Save image to temp/downloads
 	imagePath := filepath.Join("temp", "downloads", taskID+"_image.png")
+	log.Printf("Saving downloaded image to: %s", imagePath)
 	file, err := os.Create(imagePath)
 	if err != nil {
+		log.Printf("Failed to create file %s: %v", imagePath, err)
 		return "", err
 	}
 	defer file.Close()
 
 	_, err = io.Copy(file, resp.Body)
 	if err != nil {
+		log.Printf("Failed to copy image data to file %s: %v", imagePath, err)
 		return "", err
 	}
 
+	log.Printf("Image downloaded successfully to: %s", imagePath)
 	return imagePath, nil
 }
 
@@ -274,95 +326,71 @@ func generateVideo(imagePath, taskID string) (string, error) {
 }
 
 func addSubtitles(videoPath, subtitleText, taskID string) (string, error) {
-	// Create subtitled video file using FFmpeg
-	// Use relative paths to avoid Windows path issues with FFmpeg
-	subtitledPath := filepath.Join("..", "..", "temp", "subtitled", taskID+"_subtitled.mp4")
+	// Call Subtitle Processor service to add subtitles
+	reqBody := map[string]interface{}{
+		"video_path":    videoPath,
+		"subtitle_text": subtitleText,
+		"position":      "bottom",
+		"font_size":     32,
+		"font_color":    "white",
+	}
 	
-	// Create SRT subtitle file with proper UTF-8 encoding using relative path
-	srtFile := filepath.Join("..", "..", "temp", taskID+"_subtitle.srt")
-	
-	// Ensure temp and subtitled directories exist
-	tempDir := filepath.Join("..", "..", "temp")
-	subtitledDir := filepath.Join("..", "..", "temp", "subtitled")
-	os.MkdirAll(tempDir, 0755)
-	os.MkdirAll(subtitledDir, 0755)
-	
-	// Create SRT content with proper format
-	// SRT format: sequence number, time range, subtitle text, blank line
-	srtContent := fmt.Sprintf("1\n00:00:00,000 --> 00:00:05,000\n%s\n\n", subtitleText)
-	
-	// Write SRT file with UTF-8 BOM for proper encoding recognition
-	// UTF-8 BOM: 0xEF, 0xBB, 0xBF
-	utf8BOM := []byte{0xEF, 0xBB, 0xBF}
-	srtBytes := append(utf8BOM, []byte(srtContent)...)
-	err := os.WriteFile(srtFile, srtBytes, 0644)
+	jsonData, err := json.Marshal(reqBody)
 	if err != nil {
-		return "", fmt.Errorf("failed to create SRT file: %v", err)
+		return "", fmt.Errorf("failed to marshal request: %v", err)
 	}
 	
-	// Log SRT file creation for debugging
-	log.Printf("Created SRT file: %s", srtFile)
-	log.Printf("SRT content: %s", srtContent)
-	defer os.Remove(srtFile) // Clean up temporary file
+	// Make HTTP request to Subtitle Processor service
+	resp, err := http.Post("http://localhost:9002/add-subtitle", "application/json", bytes.NewBuffer(jsonData))
+	if err != nil {
+		return "", fmt.Errorf("failed to call subtitle processor: %v", err)
+	}
+	defer resp.Body.Close()
 	
-	// Try multiple font paths for Chinese character support
-	fontPaths := []string{
-		"C:/Windows/Fonts/msjh.ttc",     // Microsoft JhengHei (Windows)
-		"C:/Windows/Fonts/simhei.ttf",   // SimHei (Windows)
-		"C:/Windows/Fonts/simsun.ttc",   // SimSun (Windows)
-		"C:/Windows/Fonts/arial.ttf",    // Arial fallback
+	if resp.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(resp.Body)
+		return "", fmt.Errorf("subtitle processor error: %s", string(body))
 	}
 	
-	var fontPath string
-	for _, path := range fontPaths {
-		if _, err := os.Stat(path); err == nil {
-			fontPath = path
-			break
+	var result map[string]interface{}
+	if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
+		return "", fmt.Errorf("failed to decode response: %v", err)
+	}
+	
+	jobID, ok := result["job_id"].(string)
+	if !ok {
+		return "", fmt.Errorf("invalid job_id in response")
+	}
+	
+	// Poll for job completion
+	for i := 0; i < 30; i++ { // Wait up to 30 seconds
+		jobResp, err := http.Get(fmt.Sprintf("http://localhost:9002/jobs/%s", jobID))
+		if err != nil {
+			time.Sleep(1 * time.Second)
+			continue
 		}
+		
+		var jobResult map[string]interface{}
+		if err := json.NewDecoder(jobResp.Body).Decode(&jobResult); err != nil {
+			jobResp.Body.Close()
+			time.Sleep(1 * time.Second)
+			continue
+		}
+		jobResp.Body.Close()
+		
+		status, _ := jobResult["status"].(string)
+		if status == "completed" {
+			outputPath, _ := jobResult["output_path"].(string)
+			return outputPath, nil
+		} else if status == "failed" {
+			errorMsg, _ := jobResult["error"].(string)
+			return "", fmt.Errorf("subtitle processing failed: %s", errorMsg)
+		}
+		
+		time.Sleep(1 * time.Second)
 	}
 	
-	// Convert Windows path to Unix-style path for FFmpeg
-	// FFmpeg on Windows prefers forward slashes
-	srtFileForFFmpeg := strings.ReplaceAll(srtFile, "\\", "/")
-	
-	// Use subtitles filter with SRT file and explicit UTF-8 encoding
-	// Add charenc parameter to explicitly specify UTF-8 encoding
-	var subtitlesFilter string
-	if fontPath != "" {
-		// Use specific font file for Chinese character support with UTF-8 encoding
-		subtitlesFilter = fmt.Sprintf("subtitles='%s':charenc=UTF-8:force_style='FontName=Microsoft JhengHei,FontSize=32,PrimaryColour=&Hffffff,OutlineColour=&H000000,Outline=2'", srtFileForFFmpeg)
-	} else {
-		// Use default system font with UTF-8 encoding
-		subtitlesFilter = fmt.Sprintf("subtitles='%s':charenc=UTF-8:force_style='FontSize=32,PrimaryColour=&Hffffff,OutlineColour=&H000000,Outline=2'", srtFileForFFmpeg)
-	}
-	
-	cmd := exec.Command("ffmpeg",
-		"-y", // overwrite output file
-		"-i", videoPath,
-		"-vf", subtitlesFilter,
-		"-c:v", "libx264", // video codec
-		"-crf", "20", // constant rate factor
-		"-preset", "medium", // encoding preset
-		"-pix_fmt", "yuv420p", // pixel format for compatibility
-		"-c:a", "copy", // copy audio stream if exists
-		subtitledPath)
-	
-	log.Printf("Executing FFmpeg SRT subtitle command: %s", cmd.String())
-	log.Printf("Original subtitle text: %s", subtitleText)
-	log.Printf("Using font: %s", fontPath)
-	log.Printf("SRT file: %s", srtFile)
-	log.Printf("SRT content: %s", srtContent)
-	
-	// Execute command
-	output, err := cmd.CombinedOutput()
-	if err != nil {
-		log.Printf("FFmpeg SRT subtitle command failed: %v", err)
-		log.Printf("FFmpeg SRT subtitle output: %s", string(output))
-		return "", fmt.Errorf("FFmpeg SRT subtitle error: %v, output: %s", err, string(output))
-	}
-	
-	log.Printf("SRT subtitled video generated successfully: %s", subtitledPath)
-	return subtitledPath, nil
+	return "", fmt.Errorf("subtitle processing timeout")
 }
 
 func testVideoHandler(c *gin.Context) {
@@ -372,32 +400,38 @@ func testVideoHandler(c *gin.Context) {
 		return
 	}
 
-	// Generate task ID
-	taskID := uuid.New().String()
+	// Call Video Generator service for test video
+	testVideoReq := map[string]interface{}{
+		"prompt":           req.SubtitleText,
+		"test_info":        req.TestInfo,
+		"background_color": req.BackgroundColor,
+	}
 
-	// Create temp directories if they don't exist
-	createTestTempDirs()
-
-	// Step 1: Generate test video with test info
-	videoPath, err := generateTestVideo(req.TestInfo, req.BackgroundColor, taskID)
+	reqBody, _ := json.Marshal(testVideoReq)
+	resp, err := http.Post("http://localhost:8003/generate-test-video", "application/json", bytes.NewBuffer(reqBody))
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to generate test video: " + err.Error()})
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to call video generator: " + err.Error()})
+		return
+	}
+	defer resp.Body.Close()
+
+	var result map[string]interface{}
+	if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to decode response: " + err.Error()})
 		return
 	}
 
-	// Step 2: Add subtitles to the test video
-	subtitledVideoPath, err := addSubtitles(videoPath, req.SubtitleText, taskID)
-	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to add subtitles: " + err.Error()})
+	if resp.StatusCode != http.StatusOK {
+		c.JSON(resp.StatusCode, gin.H{"error": "Video generator error: " + fmt.Sprintf("%v", result)})
 		return
 	}
 
+	// Return the response from Video Generator
 	c.JSON(http.StatusOK, gin.H{
-		"message":              "Test video generated successfully",
-		"task_id":              taskID,
-		"test_info":            req.TestInfo,
-		"subtitled_video_path": subtitledVideoPath,
-		"download_url":         fmt.Sprintf("http://localhost:8000/api/v1/download/%s", taskID),
+		"message":      "Test video generation started",
+		"job_id":       result["job_id"],
+		"status":       result["status"],
+		"download_url": fmt.Sprintf("http://localhost:8003/download/%s", result["job_id"]),
 	})
 }
 
@@ -507,4 +541,524 @@ func generateTestVideo(testInfo, backgroundColor, taskID string) (string, error)
 	
 	log.Printf("Test video generated successfully: %s", videoPath)
 	return videoPath, nil
+}
+
+type AddSubtitleRequest struct {
+	ImagePath    string `json:"image_path" binding:"required"`
+	SubtitleText string `json:"subtitle_text" binding:"required"`
+	OutputPath   string `json:"output_path" binding:"required"`
+}
+
+// ExternalVideoRequest 處理外部完整API請求的結構體
+type ExternalVideoRequest struct {
+	ID               string `json:"id" binding:"required"`
+	ImagePath        string `json:"image_path" binding:"required"`
+	Prompt           string `json:"prompt" binding:"required"`
+	Subtitle         string `json:"subtitle" binding:"required"`
+	SubtitleColor    string `json:"subtitle_color"`
+	SubtitlePosition string `json:"subtitle_position"`
+	AspectRatio      string `json:"aspect_ratio"`
+	ChineseFont      string `json:"chinese_font"`
+	EnglishFont      string `json:"english_font"`
+	TestMode         bool   `json:"test_mode"`
+	ReturnURL        string `json:"return_url"`
+}
+
+// TaskStatus 任務狀態追蹤結構體
+type TaskStatus struct {
+	ID           string    `json:"id"`
+	Status       string    `json:"status"`       // processing, video_generation, subtitle_processing, completed, failed
+	Progress     int       `json:"progress"`     // 0-100
+	CurrentStep  string    `json:"current_step"` // 當前處理步驟描述
+	VideoJobID   string    `json:"video_job_id,omitempty"`
+	SubtitleJobID string   `json:"subtitle_job_id,omitempty"`
+	DownloadURL  string    `json:"download_url,omitempty"`
+	ErrorMessage string    `json:"error_message,omitempty"`
+	CreatedAt    time.Time `json:"created_at"`
+	UpdatedAt    time.Time `json:"updated_at"`
+}
+
+// TaskStore 任務狀態存儲
+type TaskStore struct {
+	tasks sync.Map
+	mu    sync.RWMutex
+}
+
+var taskStore = &TaskStore{}
+
+// UpdateTaskStatus 更新任務狀態
+func (ts *TaskStore) UpdateTaskStatus(taskID, status, currentStep string, progress int) {
+	ts.mu.Lock()
+	defer ts.mu.Unlock()
+	
+	if value, ok := ts.tasks.Load(taskID); ok {
+		task := value.(*TaskStatus)
+		task.Status = status
+		task.CurrentStep = currentStep
+		task.Progress = progress
+		task.UpdatedAt = time.Now()
+		ts.tasks.Store(taskID, task)
+	}
+}
+
+// SetTaskError 設置任務錯誤
+func (ts *TaskStore) SetTaskError(taskID, errorMessage string) {
+	ts.mu.Lock()
+	defer ts.mu.Unlock()
+	
+	if value, ok := ts.tasks.Load(taskID); ok {
+		task := value.(*TaskStatus)
+		task.Status = "failed"
+		task.ErrorMessage = errorMessage
+		task.UpdatedAt = time.Now()
+		ts.tasks.Store(taskID, task)
+	}
+}
+
+// SetTaskCompleted 設置任務完成
+func (ts *TaskStore) SetTaskCompleted(taskID, downloadURL string) {
+	ts.mu.Lock()
+	defer ts.mu.Unlock()
+	
+	if value, ok := ts.tasks.Load(taskID); ok {
+		task := value.(*TaskStatus)
+		task.Status = "completed"
+		task.Progress = 100
+		task.CurrentStep = "任務完成"
+		task.DownloadURL = downloadURL
+		task.UpdatedAt = time.Now()
+		ts.tasks.Store(taskID, task)
+	}
+}
+
+// GetTaskStatus 獲取任務狀態
+func (ts *TaskStore) GetTaskStatus(taskID string) (*TaskStatus, bool) {
+	if value, ok := ts.tasks.Load(taskID); ok {
+		return value.(*TaskStatus), true
+	}
+	return nil, false
+}
+
+// CreateTask 創建新任務
+func (ts *TaskStore) CreateTask(taskID string) {
+	task := &TaskStatus{
+		ID:          taskID,
+		Status:      "processing",
+		Progress:    0,
+		CurrentStep: "開始處理請求",
+		CreatedAt:   time.Now(),
+		UpdatedAt:   time.Now(),
+	}
+	ts.tasks.Store(taskID, task)
+}
+
+func addSubtitleHandler(c *gin.Context) {
+	var req AddSubtitleRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+
+	// 調用 Subtitle Processor 服務的 create-video 端點
+	subtitleReq := map[string]interface{}{
+		"image_path":    req.ImagePath,
+		"subtitle_text": req.SubtitleText,
+		"position":      "bottom",
+		"font_size":     24,
+		"font_color":    "white",
+		"duration":      5,
+	}
+
+	reqBody, _ := json.Marshal(subtitleReq)
+	resp, err := http.Post("http://localhost:9002/create-video", "application/json", bytes.NewBuffer(reqBody))
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to call subtitle processor: " + err.Error()})
+		return
+	}
+	defer resp.Body.Close()
+
+	var result map[string]interface{}
+	if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to decode response: " + err.Error()})
+		return
+	}
+
+	if resp.StatusCode != http.StatusAccepted {
+		c.JSON(resp.StatusCode, gin.H{"error": "subtitle processor error: " + fmt.Sprintf("%v", result)})
+		return
+	}
+
+	// 等待處理完成並返回結果
+	jobID, ok := result["job_id"].(string)
+	if !ok {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "Invalid job_id from subtitle processor"})
+		return
+	}
+
+	// 輪詢任務狀態直到完成
+	for i := 0; i < 30; i++ { // 最多等待30秒
+		time.Sleep(1 * time.Second)
+		
+		jobResp, err := http.Get(fmt.Sprintf("http://localhost:9002/jobs/%s", jobID))
+		if err != nil {
+			continue
+		}
+		
+		var jobResult map[string]interface{}
+		if err := json.NewDecoder(jobResp.Body).Decode(&jobResult); err != nil {
+			jobResp.Body.Close()
+			continue
+		}
+		jobResp.Body.Close()
+		
+		status, _ := jobResult["status"].(string)
+		if status == "completed" {
+			c.JSON(http.StatusOK, gin.H{
+				"message": "Subtitle processing completed",
+				"job_id": jobID,
+				"output_path": jobResult["output_path"],
+			})
+			return
+		} else if status == "failed" {
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "Subtitle processing failed"})
+			return
+		}
+	}
+	
+	c.JSON(http.StatusRequestTimeout, gin.H{"error": "Subtitle processing timeout"})
+}
+
+// externalVideoRequestHandler 處理外部完整API請求
+func externalVideoRequestHandler(c *gin.Context) {
+	var req ExternalVideoRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+
+	// 設置默認值
+	if req.SubtitleColor == "" {
+		req.SubtitleColor = "#FFFFFF"
+	}
+	if req.SubtitlePosition == "" {
+		req.SubtitlePosition = "bottom"
+	}
+	if req.AspectRatio == "" {
+		req.AspectRatio = "16:9"
+	}
+	if req.ChineseFont == "" {
+		req.ChineseFont = "Microsoft JhengHei"
+	}
+	if req.EnglishFont == "" {
+		req.EnglishFont = "Arial"
+	}
+
+	// 創建任務狀態追蹤
+	taskStore.CreateTask(req.ID)
+
+	// 異步處理完整的影片生成流程
+	go processExternalVideoRequest(req)
+
+	c.JSON(http.StatusAccepted, gin.H{
+		"message": "Request accepted",
+		"task_id": req.ID,
+		"status":  "processing",
+	})
+}
+
+// getTaskStatusHandler 獲取任務狀態
+func getTaskStatusHandler(c *gin.Context) {
+	taskID := c.Param("id")
+	if taskID == "" {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "Task ID is required"})
+		return
+	}
+
+	task, exists := taskStore.GetTaskStatus(taskID)
+	if !exists {
+		c.JSON(http.StatusNotFound, gin.H{"error": "Task not found"})
+		return
+	}
+
+	c.JSON(http.StatusOK, task)
+}
+
+// processExternalVideoRequest 處理外部API請求的完整流程
+func processExternalVideoRequest(req ExternalVideoRequest) {
+	defer func() {
+		if r := recover(); r != nil {
+			log.Printf("Recovered from panic in processExternalVideoRequest for task %s: %v", req.ID, r)
+			taskStore.SetTaskError(req.ID, fmt.Sprintf("系統錯誤: %v", r))
+			if req.ReturnURL != "" {
+				sendCallback(req.ReturnURL, req.ID, "failed", "")
+			}
+		}
+	}()
+
+	log.Printf("Starting external video request processing for task %s", req.ID)
+
+	// 更新狀態：開始影片生成
+	taskStore.UpdateTaskStatus(req.ID, "video_generation", "正在下載圖片", 5)
+
+	// 步驟0: 下載圖片到本地（如果是外部URL）
+	localImagePath, err := downloadImage(req.ImagePath, req.ID)
+	if err != nil {
+		log.Printf("Failed to download image for task %s: %v", req.ID, err)
+		taskStore.SetTaskError(req.ID, fmt.Sprintf("圖片下載失敗: %v", err))
+		if req.ReturnURL != "" {
+			sendCallback(req.ReturnURL, req.ID, "failed", "")
+		}
+		return
+	}
+
+	// 更新狀態：開始影片生成
+	taskStore.UpdateTaskStatus(req.ID, "video_generation", "正在生成影片", 10)
+
+	// 步驟1: 調用Video Generator生成影片
+	// 轉換為絕對路徑
+	absImagePath, err := filepath.Abs(localImagePath)
+	if err != nil {
+		log.Printf("Failed to get absolute path for task %s: %v", req.ID, err)
+		absImagePath = localImagePath // 如果轉換失敗，使用原路徑
+	}
+	log.Printf("Sending image path to Video Generator: %s", absImagePath)
+	
+	videoGenReq := map[string]interface{}{
+		"image_path":   absImagePath,
+		"prompt":       req.Prompt,
+		"aspect_ratio": req.AspectRatio,
+		"test_mode":    req.TestMode,
+	}
+
+	reqBody, _ := json.Marshal(videoGenReq)
+	resp, err := http.Post("http://localhost:8003/generate-from-image", "application/json", bytes.NewBuffer(reqBody))
+	if err != nil {
+		log.Printf("Failed to call video generator for task %s: %v", req.ID, err)
+		taskStore.SetTaskError(req.ID, fmt.Sprintf("影片生成服務調用失敗: %v", err))
+		if req.ReturnURL != "" {
+			sendCallback(req.ReturnURL, req.ID, "failed", "")
+		}
+		return
+	}
+	defer resp.Body.Close()
+
+	var videoResult map[string]interface{}
+	if err := json.NewDecoder(resp.Body).Decode(&videoResult); err != nil {
+		log.Printf("Failed to decode video generator response for task %s: %v", req.ID, err)
+		taskStore.SetTaskError(req.ID, fmt.Sprintf("影片生成服務響應解析失敗: %v", err))
+		if req.ReturnURL != "" {
+			sendCallback(req.ReturnURL, req.ID, "failed", "")
+		}
+		return
+	}
+
+	if resp.StatusCode != http.StatusOK {
+		log.Printf("Video generator error for task %s: %v", req.ID, videoResult)
+		taskStore.SetTaskError(req.ID, fmt.Sprintf("影片生成失敗: %v", videoResult))
+		if req.ReturnURL != "" {
+			sendCallback(req.ReturnURL, req.ID, "failed", "")
+		}
+		return
+	}
+
+	videoJobID, ok := videoResult["job_id"].(string)
+	if !ok {
+		log.Printf("Invalid job_id from video generator for task %s", req.ID)
+		taskStore.SetTaskError(req.ID, "影片生成服務返回無效的任務ID")
+		if req.ReturnURL != "" {
+			sendCallback(req.ReturnURL, req.ID, "failed", "")
+		}
+		return
+	}
+
+	// 更新狀態：等待影片生成完成
+	taskStore.UpdateTaskStatus(req.ID, "video_generation", "等待影片生成完成", 30)
+	if value, ok := taskStore.tasks.Load(req.ID); ok {
+		task := value.(*TaskStatus)
+		task.VideoJobID = videoJobID
+		taskStore.tasks.Store(req.ID, task)
+	}
+
+	// 等待影片生成完成
+	videoPath, err := waitForVideoGeneration(videoJobID)
+	if err != nil {
+		log.Printf("Video generation failed for task %s: %v", req.ID, err)
+		taskStore.SetTaskError(req.ID, fmt.Sprintf("影片生成失敗: %v", err))
+		if req.ReturnURL != "" {
+			sendCallback(req.ReturnURL, req.ID, "failed", "")
+		}
+		return
+	}
+
+	// 轉換為絕對路徑
+	absoluteVideoPath := filepath.Join("C:\\Paul\\toDo\\genVideoSub_Go\\cmd\\video-generator", videoPath)
+	log.Printf("Video path: %s, Absolute path: %s", videoPath, absoluteVideoPath)
+
+	// 更新狀態：開始字幕處理
+	taskStore.UpdateTaskStatus(req.ID, "subtitle_processing", "正在添加字幕", 60)
+
+	// 步驟2: 調用Subtitle Processor添加字幕
+	subtitleReq := map[string]interface{}{
+		"video_url":         absoluteVideoPath,
+		"subtitle_text":     req.Subtitle,
+		"position":          req.SubtitlePosition,
+		"font_color":        req.SubtitleColor,
+		"chinese_font":      req.ChineseFont,
+		"english_font":      req.EnglishFont,
+		"font_size":         24,
+	}
+
+	subtitleReqBody, _ := json.Marshal(subtitleReq)
+	subtitleResp, err := http.Post("http://localhost:9002/add-subtitle", "application/json", bytes.NewBuffer(subtitleReqBody))
+	if err != nil {
+		log.Printf("Failed to call subtitle processor for task %s: %v", req.ID, err)
+		taskStore.SetTaskError(req.ID, fmt.Sprintf("字幕處理服務調用失敗: %v", err))
+		if req.ReturnURL != "" {
+			sendCallback(req.ReturnURL, req.ID, "failed", "")
+		}
+		return
+	}
+	defer subtitleResp.Body.Close()
+
+	var subtitleResult map[string]interface{}
+	if err := json.NewDecoder(subtitleResp.Body).Decode(&subtitleResult); err != nil {
+		log.Printf("Failed to decode subtitle processor response for task %s: %v", req.ID, err)
+		taskStore.SetTaskError(req.ID, fmt.Sprintf("字幕處理服務響應解析失敗: %v", err))
+		if req.ReturnURL != "" {
+			sendCallback(req.ReturnURL, req.ID, "failed", "")
+		}
+		return
+	}
+
+	if subtitleResp.StatusCode != http.StatusAccepted {
+		log.Printf("Subtitle processor error for task %s: %v", req.ID, subtitleResult)
+		taskStore.SetTaskError(req.ID, fmt.Sprintf("字幕處理失敗: %v", subtitleResult))
+		if req.ReturnURL != "" {
+			sendCallback(req.ReturnURL, req.ID, "failed", "")
+		}
+		return
+	}
+
+	subtitleJobID, ok := subtitleResult["job_id"].(string)
+	if !ok {
+		log.Printf("Invalid job_id from subtitle processor for task %s", req.ID)
+		taskStore.SetTaskError(req.ID, "字幕處理服務返回無效的任務ID")
+		if req.ReturnURL != "" {
+			sendCallback(req.ReturnURL, req.ID, "failed", "")
+		}
+		return
+	}
+
+	// 更新狀態：等待字幕處理完成
+	taskStore.UpdateTaskStatus(req.ID, "subtitle_processing", "等待字幕處理完成", 80)
+	if value, ok := taskStore.tasks.Load(req.ID); ok {
+		task := value.(*TaskStatus)
+		task.SubtitleJobID = subtitleJobID
+		taskStore.tasks.Store(req.ID, task)
+	}
+
+	// 等待字幕處理完成
+	_, err = waitForSubtitleProcessing(subtitleJobID)
+	if err != nil {
+		log.Printf("Subtitle processing failed for task %s: %v", req.ID, err)
+		taskStore.SetTaskError(req.ID, fmt.Sprintf("字幕處理失敗: %v", err))
+		if req.ReturnURL != "" {
+			sendCallback(req.ReturnURL, req.ID, "failed", "")
+		}
+		return
+	}
+
+	// 步驟3: 完成處理並發送回調
+	log.Printf("External video request completed for task %s", req.ID)
+	downloadURL := fmt.Sprintf("http://localhost:8000/api/v1/download/%s", req.ID)
+	
+	// 更新狀態：任務完成
+	taskStore.SetTaskCompleted(req.ID, downloadURL)
+	
+	if req.ReturnURL != "" {
+		sendCallback(req.ReturnURL, req.ID, "completed", downloadURL)
+	}
+}
+
+// waitForVideoGeneration 等待影片生成完成
+func waitForVideoGeneration(jobID string) (string, error) {
+	for i := 0; i < 60; i++ { // 最多等待5分鐘
+		time.Sleep(5 * time.Second)
+		
+		resp, err := http.Get(fmt.Sprintf("http://localhost:8003/jobs/%s", jobID))
+		if err != nil {
+			continue
+		}
+		
+		var result map[string]interface{}
+		if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
+			resp.Body.Close()
+			continue
+		}
+		resp.Body.Close()
+		
+		status, _ := result["status"].(string)
+		if status == "completed" {
+			if localPath, ok := result["local_path"].(string); ok {
+				return localPath, nil
+			}
+		} else if status == "failed" {
+			return "", fmt.Errorf("video generation failed")
+		}
+	}
+	return "", fmt.Errorf("video generation timeout")
+}
+
+// waitForSubtitleProcessing 等待字幕處理完成
+func waitForSubtitleProcessing(jobID string) (string, error) {
+	for i := 0; i < 30; i++ { // 最多等待2.5分鐘
+		time.Sleep(5 * time.Second)
+		
+		resp, err := http.Get(fmt.Sprintf("http://localhost:9002/jobs/%s", jobID))
+		if err != nil {
+			continue
+		}
+		
+		var result map[string]interface{}
+		if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
+			resp.Body.Close()
+			continue
+		}
+		resp.Body.Close()
+		
+		status, _ := result["status"].(string)
+		if status == "completed" {
+			if outputPath, ok := result["output_path"].(string); ok {
+				return outputPath, nil
+			}
+		} else if status == "failed" {
+			return "", fmt.Errorf("subtitle processing failed")
+		}
+	}
+	return "", fmt.Errorf("subtitle processing timeout")
+}
+
+// sendCallback 發送回調通知
+func sendCallback(returnURL, taskID, status, downloadURL string) {
+	callbackData := map[string]interface{}{
+		"task_id":     taskID,
+		"status":      status,
+		"download_url": downloadURL,
+		"timestamp":   time.Now().Unix(),
+	}
+
+	reqBody, err := json.Marshal(callbackData)
+	if err != nil {
+		log.Printf("Failed to marshal callback data for task %s: %v", taskID, err)
+		return
+	}
+
+	resp, err := http.Post(returnURL, "application/json", bytes.NewBuffer(reqBody))
+	if err != nil {
+		log.Printf("Failed to send callback for task %s: %v", taskID, err)
+		return
+	}
+	defer resp.Body.Close()
+
+	log.Printf("Callback sent successfully for task %s to %s", taskID, returnURL)
 }
