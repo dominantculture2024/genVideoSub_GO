@@ -1,0 +1,13 @@
+{
+  "id": "test-task-local-001",
+  "image_path": "C:\\Paul\\toDo\\genVideoSub_Go\\temp\\test_image.png",
+  "prompt": "Create a beautiful video from this image with smooth transitions",
+  "subtitle": "這是一個測試字幕 - This is a test subtitle",
+  "subtitle_color": "#FFFFFF",
+  "subtitle_position": "bottom",
+  "aspect_ratio": "16:9",
+  "chinese_font": "Microsoft YaHei",
+  "english_font": "Arial",
+  "test_mode": true,
+  "return_url": "http://localhost:9999/callback"
+}

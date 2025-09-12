@@ -856,7 +856,7 @@ func generateVideoFromImage(imagePath, taskID string) (string, error) {
 	return generateVideoFromImageWithAspectRatio(imagePath, taskID, "16:9")
 }
 
-// generateVideoFromImageWithAspectRatio 從圖片生成指定比例的影片
+// generateVideoFromImageWithAspectRatio 從圖片生成與圖片相同比例的影片並加入zoom in效果
 func generateVideoFromImageWithAspectRatio(imagePath, taskID, aspectRatio string) (string, error) {
 	// 獲取圖片尺寸
 	width, height, err := getImageDimensionsFromURL(imagePath)
@@ -864,24 +864,38 @@ func generateVideoFromImageWithAspectRatio(imagePath, taskID, aspectRatio string
 		return "", fmt.Errorf("failed to get image dimensions: %v", err)
 	}
 
-	// 計算目標尺寸
-	targetWidth, targetHeight := calculateTargetDimensions(width, height, aspectRatio)
+	// 使用圖片原始比例而不是指定比例
+	originalAspectRatio := float64(width) / float64(height)
+	log.Printf("Original image aspect ratio: %.3f (%dx%d)", originalAspectRatio, width, height)
+
+	// 計算目標尺寸，保持圖片原始比例
+	var targetWidth, targetHeight int
+	if originalAspectRatio > 1 {
+		// 橫向圖片
+		targetWidth = 1920
+		targetHeight = int(float64(targetWidth) / originalAspectRatio)
+		// 確保高度是偶數
+		if targetHeight%2 != 0 {
+			targetHeight++
+		}
+	} else {
+		// 直向或正方形圖片
+		targetHeight = 1080
+		targetWidth = int(float64(targetHeight) * originalAspectRatio)
+		// 確保寬度是偶數
+		if targetWidth%2 != 0 {
+			targetWidth++
+		}
+	}
 
 	// 創建輸出影片路徑
 	videoPath := filepath.Join("./temp/videos", taskID+"_generated.mp4")
 
-	// 創建視頻濾鏡
-	var videoFilter string
-	if aspectRatio == "9:16" {
-		// 垂直視頻：添加模糊背景
-		videoFilter = fmt.Sprintf("[0:v]scale=%d:%d:force_original_aspect_ratio=decrease,pad=%d:%d:(ow-iw)/2:(oh-ih)/2:black[main];[0:v]scale=%d:%d,gblur=sigma=20[bg];[bg][main]overlay", targetWidth, targetHeight, targetWidth, targetHeight, targetWidth, targetHeight)
-	} else if aspectRatio == "1:1" {
-		// 正方形視頻：簡單縮放到正方形
-		videoFilter = fmt.Sprintf("scale=%d:%d:force_original_aspect_ratio=decrease,pad=%d:%d:(ow-iw)/2:(oh-ih)/2:black", targetWidth, targetHeight, targetWidth, targetHeight)
-	} else {
-		// 水平視頻：簡單縮放
-		videoFilter = fmt.Sprintf("scale=%d:%d:force_original_aspect_ratio=decrease,pad=%d:%d:(ow-iw)/2:(oh-ih)/2:black", targetWidth, targetHeight, targetWidth, targetHeight)
-	}
+	// 創建帶有平滑zoom in效果的視頻濾鏡
+	// 從1.0倍縮放到1.05倍，使用更慢的縮放速度來減少抖動感
+	// 調整縮放增量從0.0002降低到0.0001，讓動畫更平滑
+	videoFilter := fmt.Sprintf("scale=%d:%d,zoompan=z='min(zoom+0.0001,1.05)':d=150:x=iw/2-(iw/zoom/2):y=ih/2-(ih/zoom/2):s=%dx%d", 
+		targetWidth, targetHeight, targetWidth, targetHeight)
 
 	// 使用 FFmpeg 將圖片轉換為 5 秒影片
 	cmd := exec.Command("ffmpeg",
@@ -897,7 +911,7 @@ func generateVideoFromImageWithAspectRatio(imagePath, taskID, aspectRatio string
 		videoPath)
 
 	log.Printf("Executing FFmpeg image to video command: %s", cmd.String())
-	log.Printf("Image dimensions: %dx%d, Target: %dx%d (%s)", width, height, targetWidth, targetHeight, aspectRatio)
+	log.Printf("Image dimensions: %dx%d, Target: %dx%d (aspect ratio: %.3f)", width, height, targetWidth, targetHeight, originalAspectRatio)
 
 	// 執行命令
 	output, err := cmd.CombinedOutput()
@@ -905,7 +919,7 @@ func generateVideoFromImageWithAspectRatio(imagePath, taskID, aspectRatio string
 		return "", fmt.Errorf("FFmpeg image to video error: %v, output: %s", err, string(output))
 	}
 
-	log.Printf("Video generated successfully from image: %s", videoPath)
+	log.Printf("Video with zoom effect generated successfully from image: %s", videoPath)
 	return videoPath, nil
 }
 

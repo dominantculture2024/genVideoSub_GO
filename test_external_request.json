@@ -1,0 +1,1 @@
+{"id": "test-fixed-features-001", "image_path": "C:\\Paul\\toDo\\genVideoSub_Go\\temp\\test_image.png", "prompt": "測試修正後的功能", "subtitle": "這是中文字幕測試 - 驗證SRT渲染和影片比例", "subtitle_color": "#FFFFFF", "subtitle_position": "bottom", "aspect_ratio": "16:9", "chinese_font": "微軟正黑體", "english_font": "Arial", "test_mode": true, "return_url": "http://localhost:8000/callback"}

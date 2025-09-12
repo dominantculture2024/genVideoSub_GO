@@ -287,10 +287,9 @@ func addSubtitleWithFFmpegAdvanced(videoPath, subtitleText, position string, fon
 	endTime := formatSRTTime(videoDuration)
 	srtContent := fmt.Sprintf("1\n00:00:00,000 --> %s\n%s\n\n", endTime, subtitleText)
 	
-	// Write SRT file with UTF-8 BOM for proper encoding recognition
-	// UTF-8 BOM: 0xEF, 0xBB, 0xBF
-	utf8BOM := []byte{0xEF, 0xBB, 0xBF}
-	srtBytes := append(utf8BOM, []byte(srtContent)...)
+	// Write SRT file with UTF-8 encoding (no BOM for better FFmpeg compatibility)
+	// Convert string to UTF-8 bytes explicitly
+	srtBytes := []byte(srtContent)
 	if err = os.WriteFile(srtFile, srtBytes, 0644); err != nil {
 		return fmt.Errorf("failed to create SRT file: %v", err)
 	}
@@ -302,17 +301,17 @@ func addSubtitleWithFFmpegAdvanced(videoPath, subtitleText, position string, fon
 	
 	// Try different font paths based on font names
 	fontPaths := []string{
-		// Chinese fonts
+		// Priority: Use known working Chinese fonts first
+		"C:/Windows/Fonts/msjh.ttc",     // Microsoft JhengHei (Windows) - Primary Chinese font
+		"C:/Windows/Fonts/simsun.ttc",   // SimSun (Windows) - Secondary Chinese font
+		"C:/Windows/Fonts/simhei.ttf",   // SimHei (Windows) - Tertiary Chinese font
+		// Try user-specified fonts
 		fmt.Sprintf("C:/Windows/Fonts/%s.ttc", strings.ReplaceAll(strings.ToLower(chineseFont), " ", "")),
 		fmt.Sprintf("C:/Windows/Fonts/%s.ttf", strings.ReplaceAll(strings.ToLower(chineseFont), " ", "")),
-		// English fonts
 		fmt.Sprintf("C:/Windows/Fonts/%s.ttf", strings.ReplaceAll(strings.ToLower(englishFont), " ", "")),
 		fmt.Sprintf("C:/Windows/Fonts/%s.ttc", strings.ReplaceAll(strings.ToLower(englishFont), " ", "")),
-		// Fallback fonts
-		"C:/Windows/Fonts/msjh.ttc",     // Microsoft JhengHei (Windows)
-		"C:/Windows/Fonts/simhei.ttf",   // SimHei (Windows)
-		"C:/Windows/Fonts/simsun.ttc",   // SimSun (Windows)
-		"C:/Windows/Fonts/arial.ttf",    // Arial fallback
+		// Last resort fallback
+		"C:/Windows/Fonts/arial.ttf",    // Arial fallback (English only)
 	}
 	
 	var fontPath string
@@ -323,19 +322,28 @@ func addSubtitleWithFFmpegAdvanced(videoPath, subtitleText, position string, fon
 		}
 	}
 	
-	// Convert Windows path to Unix-style path for FFmpeg
-	// FFmpeg on Windows prefers forward slashes
-	srtFileForFFmpeg := strings.ReplaceAll(srtFile, "\\", "/")
-	
-	// Use subtitles filter with SRT file and explicit UTF-8 encoding
-	// Add charenc parameter to explicitly specify UTF-8 encoding
+	// Use drawtext filter instead of subtitles for better Chinese character support
+	// This approach directly renders text with specified font
 	var subtitlesFilter string
 	if fontPath != "" {
-		// Use specific font file for Chinese character support with UTF-8 encoding
-		subtitlesFilter = fmt.Sprintf("subtitles='%s':charenc=UTF-8:force_style='FontName=Microsoft JhengHei,FontSize=32,PrimaryColour=&Hffffff,OutlineColour=&H000000,Outline=2'", srtFileForFFmpeg)
+		// Use specific font file for Chinese character support
+		// Convert Windows path to Unix-style for FFmpeg and escape properly
+		fontPathForFFmpeg := strings.ReplaceAll(fontPath, "\\", "/")
+		// Escape special characters for FFmpeg filter
+		fontPathEscaped := strings.ReplaceAll(fontPathForFFmpeg, ":", "\\:")
+		// Escape subtitle text for drawtext filter
+		escapedText := strings.ReplaceAll(subtitleText, ":", "\\:")
+		escapedText = strings.ReplaceAll(escapedText, "'", "\\'")
+		// Use drawtext filter with font file
+		subtitlesFilter = fmt.Sprintf("drawtext=fontfile='%s':text='%s':fontcolor=white:fontsize=32:x=(w-text_w)/2:y=h-text_h-50:borderw=2:bordercolor=black", fontPathEscaped, escapedText)
+		log.Printf("Using drawtext with font file: %s", fontPathForFFmpeg)
 	} else {
-		// Use default system font with UTF-8 encoding
-		subtitlesFilter = fmt.Sprintf("subtitles='%s':charenc=UTF-8:force_style='FontSize=32,PrimaryColour=&Hffffff,OutlineColour=&H000000,Outline=2'", srtFileForFFmpeg)
+		// Use system font name for drawtext
+		// Escape subtitle text for drawtext filter
+		escapedText := strings.ReplaceAll(subtitleText, ":", "\\:")
+		escapedText = strings.ReplaceAll(escapedText, "'", "\\'")
+		subtitlesFilter = fmt.Sprintf("drawtext=fontfile='C:/Windows/Fonts/msjh.ttc':text='%s':fontcolor=white:fontsize=32:x=(w-text_w)/2:y=h-text_h-50:borderw=2:bordercolor=black", escapedText)
+		log.Printf("Using drawtext with system font")
 	}
 	
 	cmd := exec.Command("ffmpeg",
@@ -351,7 +359,11 @@ func addSubtitleWithFFmpegAdvanced(videoPath, subtitleText, position string, fon
 	
 	log.Printf("Executing FFmpeg SRT subtitle command: %s", cmd.String())
 	log.Printf("Original subtitle text: %s", subtitleText)
-	log.Printf("Using font: %s", fontPath)
+	if fontPath != "" {
+		log.Printf("Using font file: %s", fontPath)
+	} else {
+		log.Printf("Warning: No suitable font file found, using system default")
+	}
 	log.Printf("SRT file: %s", srtFile)
 	log.Printf("SRT content: %s", srtContent)
 	

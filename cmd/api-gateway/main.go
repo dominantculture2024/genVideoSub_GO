@@ -730,11 +730,21 @@ func addSubtitleHandler(c *gin.Context) {
 
 // externalVideoRequestHandler 處理外部完整API請求
 func externalVideoRequestHandler(c *gin.Context) {
+	// 讀取原始請求體進行調試
+	body, _ := c.GetRawData()
+	log.Printf("Raw request body: %s", string(body))
+	
+	// 重新設置請求體供後續解析
+	c.Request.Body = io.NopCloser(bytes.NewBuffer(body))
+	
 	var req ExternalVideoRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
 	}
+	
+	// 調試：打印解析後的字幕文本
+	log.Printf("Parsed subtitle text: %s", req.Subtitle)
 
 	// 設置默認值
 	if req.SubtitleColor == "" {
