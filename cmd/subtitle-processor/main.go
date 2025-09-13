@@ -58,8 +58,15 @@ func main() {
 	r.POST("/create-video", createVideoHandler)
 	r.GET("/jobs/:id", getJobHandler)
 
-	log.Println("Subtitle Processor starting on :9002")
-	log.Fatal(r.Run(":9002"))
+	// 從環境變量讀取端口，默認為8004
+	port := os.Getenv("PORT")
+	if port == "" {
+		port = "8004"
+	}
+	port = ":" + port
+
+	log.Printf("Subtitle Processor starting on %s", port)
+	log.Fatal(r.Run(port))
 }
 
 func addSubtitleHandler(c *gin.Context) {
@@ -73,10 +80,25 @@ func addSubtitleHandler(c *gin.Context) {
 		EnglishFont  string `json:"english_font"`
 	}
 
-	if err := c.ShouldBindJSON(&req); err != nil {
+	// 確保請求和響應內容類型為UTF-8
+	c.Header("Content-Type", "application/json; charset=utf-8")
+	
+	// 讀取原始請求體以確保UTF-8編碼正確處理
+	body, err := c.GetRawData()
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "Failed to read request body"})
+		return
+	}
+	
+	// 手動解析JSON以確保UTF-8編碼
+	if err := json.Unmarshal(body, &req); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
 	}
+	
+	// 記錄接收到的中文字幕文本以進行調試
+	log.Printf("Received subtitle text: %s (length: %d)", req.SubtitleText, len(req.SubtitleText))
+	log.Printf("Subtitle text bytes: %v", []byte(req.SubtitleText))
 
 	// 設置默認值
 	if req.Position == "" {
@@ -133,7 +155,18 @@ func createVideoHandler(c *gin.Context) {
 		AspectRatio  string `json:"aspect_ratio"`
 	}
 
-	if err := c.ShouldBindJSON(&req); err != nil {
+	// 確保請求和響應內容類型為UTF-8
+	c.Header("Content-Type", "application/json; charset=utf-8")
+	
+	// 讀取原始請求體以確保UTF-8編碼正確處理
+	body, err := c.GetRawData()
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "Failed to read request body"})
+		return
+	}
+	
+	// 手動解析JSON以確保UTF-8編碼
+	if err := json.Unmarshal(body, &req); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
 	}
@@ -210,6 +243,14 @@ func getJobHandler(c *gin.Context) {
 	}
 
 	job := value.(*SubtitleJob)
+	
+	// 確保響應內容類型為UTF-8
+	c.Header("Content-Type", "application/json; charset=utf-8")
+	
+	// 記錄返回的中文字幕文本以進行調試
+	log.Printf("Returning job %s with subtitle text: %s (length: %d)", job.ID, job.SubtitleText, len(job.SubtitleText))
+	log.Printf("Subtitle text bytes: %v", []byte(job.SubtitleText))
+	
 	c.JSON(http.StatusOK, job)
 }
 
@@ -270,48 +311,14 @@ func addSubtitleWithFFmpeg(videoPath, subtitleText, position string, fontSize in
 }
 
 func addSubtitleWithFFmpegAdvanced(videoPath, subtitleText, position string, fontSize int, fontColor, chineseFont, englishFont, outputPath string) error {
-	// Get video duration first
-	videoDuration, err := getVideoDuration(videoPath)
-	if err != nil {
-		log.Printf("Failed to get video duration, using default 5 seconds: %v", err)
-		videoDuration = 5 // default to 5 seconds
-	}
-	// Create SRT subtitle file with proper UTF-8 encoding
-	srtFile := filepath.Join("temp", fmt.Sprintf("%s_subtitle.srt", filepath.Base(outputPath)))
-	
-	// Ensure temp directory exists
-	os.MkdirAll("temp", 0755)
-	
-	// Create SRT content with proper format based on actual video duration
-	// SRT format: sequence number, time range, subtitle text, blank line
-	endTime := formatSRTTime(videoDuration)
-	srtContent := fmt.Sprintf("1\n00:00:00,000 --> %s\n%s\n\n", endTime, subtitleText)
-	
-	// Write SRT file with UTF-8 encoding (no BOM for better FFmpeg compatibility)
-	// Convert string to UTF-8 bytes explicitly
-	srtBytes := []byte(srtContent)
-	if err = os.WriteFile(srtFile, srtBytes, 0644); err != nil {
-		return fmt.Errorf("failed to create SRT file: %v", err)
-	}
-	
-	// Log SRT file creation for debugging
-	log.Printf("Created SRT file: %s", srtFile)
-	log.Printf("SRT content: %s", srtContent)
-	defer os.Remove(srtFile) // Clean up temporary file
-	
 	// Try different font paths based on font names
 	fontPaths := []string{
-		// Priority: Use known working Chinese fonts first
 		"C:/Windows/Fonts/msjh.ttc",     // Microsoft JhengHei (Windows) - Primary Chinese font
 		"C:/Windows/Fonts/simsun.ttc",   // SimSun (Windows) - Secondary Chinese font
 		"C:/Windows/Fonts/simhei.ttf",   // SimHei (Windows) - Tertiary Chinese font
-		// Try user-specified fonts
 		fmt.Sprintf("C:/Windows/Fonts/%s.ttc", strings.ReplaceAll(strings.ToLower(chineseFont), " ", "")),
 		fmt.Sprintf("C:/Windows/Fonts/%s.ttf", strings.ReplaceAll(strings.ToLower(chineseFont), " ", "")),
-		fmt.Sprintf("C:/Windows/Fonts/%s.ttf", strings.ReplaceAll(strings.ToLower(englishFont), " ", "")),
-		fmt.Sprintf("C:/Windows/Fonts/%s.ttc", strings.ReplaceAll(strings.ToLower(englishFont), " ", "")),
-		// Last resort fallback
-		"C:/Windows/Fonts/arial.ttf",    // Arial fallback (English only)
+		"C:/Windows/Fonts/arial.ttf",    // Arial fallback
 	}
 	
 	var fontPath string
@@ -322,28 +329,43 @@ func addSubtitleWithFFmpegAdvanced(videoPath, subtitleText, position string, fon
 		}
 	}
 	
-	// Use drawtext filter instead of subtitles for better Chinese character support
-	// This approach directly renders text with specified font
+	// Create a temporary text file with UTF-8 encoding for Chinese text
+	textFile := filepath.Join("temp", fmt.Sprintf("%s_text.txt", filepath.Base(outputPath)))
+	os.MkdirAll("temp", 0755)
+	
+	// 確保字幕文本正確編碼並記錄調試信息
+	log.Printf("Writing subtitle text to file: %s", subtitleText)
+	log.Printf("Subtitle text length: %d, bytes: %v", len(subtitleText), []byte(subtitleText))
+	
+	// Write subtitle text to file with UTF-8 encoding (without BOM)
+	textBytes := []byte(subtitleText)
+	if err := os.WriteFile(textFile, textBytes, 0644); err != nil {
+		return fmt.Errorf("failed to create text file: %v", err)
+	}
+	
+	// 驗證文件內容
+	if readBack, err := os.ReadFile(textFile); err == nil {
+		log.Printf("File content verification: %s (bytes: %v)", string(readBack), readBack)
+	} else {
+		log.Printf("Failed to verify file content: %v", err)
+	}
+	
+	defer os.Remove(textFile) // Clean up temporary file
+	
+	// Use drawtext filter with textfile parameter for better UTF-8 support
 	var subtitlesFilter string
 	if fontPath != "" {
-		// Use specific font file for Chinese character support
-		// Convert Windows path to Unix-style for FFmpeg and escape properly
 		fontPathForFFmpeg := strings.ReplaceAll(fontPath, "\\", "/")
-		// Escape special characters for FFmpeg filter
 		fontPathEscaped := strings.ReplaceAll(fontPathForFFmpeg, ":", "\\:")
-		// Escape subtitle text for drawtext filter
-		escapedText := strings.ReplaceAll(subtitleText, ":", "\\:")
-		escapedText = strings.ReplaceAll(escapedText, "'", "\\'")
-		// Use drawtext filter with font file
-		subtitlesFilter = fmt.Sprintf("drawtext=fontfile='%s':text='%s':fontcolor=white:fontsize=32:x=(w-text_w)/2:y=h-text_h-50:borderw=2:bordercolor=black", fontPathEscaped, escapedText)
-		log.Printf("Using drawtext with font file: %s", fontPathForFFmpeg)
+		textFileForFFmpeg := strings.ReplaceAll(textFile, "\\", "/")
+		textFileEscaped := strings.ReplaceAll(textFileForFFmpeg, ":", "\\:")
+		subtitlesFilter = fmt.Sprintf("drawtext=fontfile='%s':textfile='%s':fontcolor=white:fontsize=32:x=(w-text_w)/2:y=h-text_h-50:borderw=2:bordercolor=black", fontPathEscaped, textFileEscaped)
+		log.Printf("Using drawtext with font file: %s and text file: %s", fontPathForFFmpeg, textFileForFFmpeg)
 	} else {
-		// Use system font name for drawtext
-		// Escape subtitle text for drawtext filter
-		escapedText := strings.ReplaceAll(subtitleText, ":", "\\:")
-		escapedText = strings.ReplaceAll(escapedText, "'", "\\'")
-		subtitlesFilter = fmt.Sprintf("drawtext=fontfile='C:/Windows/Fonts/msjh.ttc':text='%s':fontcolor=white:fontsize=32:x=(w-text_w)/2:y=h-text_h-50:borderw=2:bordercolor=black", escapedText)
-		log.Printf("Using drawtext with system font")
+		textFileForFFmpeg := strings.ReplaceAll(textFile, "\\", "/")
+		textFileEscaped := strings.ReplaceAll(textFileForFFmpeg, ":", "\\:")
+		subtitlesFilter = fmt.Sprintf("drawtext=fontfile='C:/Windows/Fonts/msjh.ttc':textfile='%s':fontcolor=white:fontsize=32:x=(w-text_w)/2:y=h-text_h-50:borderw=2:bordercolor=black", textFileEscaped)
+		log.Printf("Using drawtext with system font and text file: %s", textFileForFFmpeg)
 	}
 	
 	cmd := exec.Command("ffmpeg",
@@ -357,25 +379,23 @@ func addSubtitleWithFFmpegAdvanced(videoPath, subtitleText, position string, fon
 		"-c:a", "copy", // copy audio stream if exists
 		outputPath)
 	
-	log.Printf("Executing FFmpeg SRT subtitle command: %s", cmd.String())
+	log.Printf("Executing FFmpeg subtitle command: %s", cmd.String())
 	log.Printf("Original subtitle text: %s", subtitleText)
 	if fontPath != "" {
 		log.Printf("Using font file: %s", fontPath)
 	} else {
 		log.Printf("Warning: No suitable font file found, using system default")
 	}
-	log.Printf("SRT file: %s", srtFile)
-	log.Printf("SRT content: %s", srtContent)
 	
 	// Execute command
 	output, err := cmd.CombinedOutput()
 	if err != nil {
-		log.Printf("FFmpeg SRT subtitle command failed: %v", err)
-		log.Printf("FFmpeg SRT subtitle output: %s", string(output))
-		return fmt.Errorf("FFmpeg SRT subtitle error: %v, output: %s", err, string(output))
+		log.Printf("FFmpeg subtitle command failed: %v", err)
+		log.Printf("FFmpeg subtitle output: %s", string(output))
+		return fmt.Errorf("FFmpeg subtitle error: %v, output: %s", err, string(output))
 	}
 	
-	log.Printf("SRT subtitled video generated successfully: %s", outputPath)
+	log.Printf("Subtitled video generated successfully: %s", outputPath)
 	return nil
 }
 

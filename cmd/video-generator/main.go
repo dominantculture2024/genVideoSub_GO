@@ -856,7 +856,7 @@ func generateVideoFromImage(imagePath, taskID string) (string, error) {
 	return generateVideoFromImageWithAspectRatio(imagePath, taskID, "16:9")
 }
 
-// generateVideoFromImageWithAspectRatio 從圖片生成與圖片相同比例的影片並加入zoom in效果
+// generateVideoFromImageWithAspectRatio 從圖片生成指定比例的影片並加入zoom in效果
 func generateVideoFromImageWithAspectRatio(imagePath, taskID, aspectRatio string) (string, error) {
 	// 獲取圖片尺寸
 	width, height, err := getImageDimensionsFromURL(imagePath)
@@ -864,38 +864,40 @@ func generateVideoFromImageWithAspectRatio(imagePath, taskID, aspectRatio string
 		return "", fmt.Errorf("failed to get image dimensions: %v", err)
 	}
 
-	// 使用圖片原始比例而不是指定比例
 	originalAspectRatio := float64(width) / float64(height)
 	log.Printf("Original image aspect ratio: %.3f (%dx%d)", originalAspectRatio, width, height)
+	log.Printf("Target aspect ratio: %s", aspectRatio)
 
-	// 計算目標尺寸，保持圖片原始比例
+	// 根據指定的aspect_ratio計算目標尺寸
 	var targetWidth, targetHeight int
-	if originalAspectRatio > 1 {
-		// 橫向圖片
-		targetWidth = 1920
-		targetHeight = int(float64(targetWidth) / originalAspectRatio)
-		// 確保高度是偶數
-		if targetHeight%2 != 0 {
-			targetHeight++
-		}
-	} else {
-		// 直向或正方形圖片
-		targetHeight = 1080
-		targetWidth = int(float64(targetHeight) * originalAspectRatio)
-		// 確保寬度是偶數
-		if targetWidth%2 != 0 {
-			targetWidth++
-		}
+	switch aspectRatio {
+	case "9:16":
+		// 豎屏比例 - 720x1280
+		targetWidth = 720
+		targetHeight = 1280
+	case "1:1":
+		// 正方形比例 - 720x720
+		targetWidth = 720
+		targetHeight = 720
+	case "16:9":
+		fallthrough
+	default:
+		// 橫屏比例 - 1280x720
+		targetWidth = 1280
+		targetHeight = 720
 	}
 
 	// 創建輸出影片路徑
 	videoPath := filepath.Join("./temp/videos", taskID+"_generated.mp4")
 
-	// 創建帶有平滑zoom in效果的視頻濾鏡
-	// 從1.0倍縮放到1.05倍，使用更慢的縮放速度來減少抖動感
-	// 調整縮放增量從0.0002降低到0.0001，讓動畫更平滑
-	videoFilter := fmt.Sprintf("scale=%d:%d,zoompan=z='min(zoom+0.0001,1.05)':d=150:x=iw/2-(iw/zoom/2):y=ih/2-(ih/zoom/2):s=%dx%d", 
-		targetWidth, targetHeight, targetWidth, targetHeight)
+	// 創建視頻濾鏡：先縮放並保持比例，然後添加黑邊，最後加入zoom效果
+	// 1. scale: 縮放圖片以適應目標尺寸，保持原始比例
+	// 2. pad: 添加黑邊以達到精確的目標尺寸
+	// 3. zoompan: 添加平滑的zoom in效果
+	scaleFilter := fmt.Sprintf("scale=%d:%d:force_original_aspect_ratio=decrease", targetWidth, targetHeight)
+	padFilter := fmt.Sprintf("pad=%d:%d:(ow-iw)/2:(oh-ih)/2:black", targetWidth, targetHeight)
+	zoomFilter := fmt.Sprintf("zoompan=z='min(zoom+0.0001,1.05)':d=150:x=iw/2-(iw/zoom/2):y=ih/2-(ih/zoom/2):s=%dx%d", targetWidth, targetHeight)
+	videoFilter := fmt.Sprintf("%s,%s,%s", scaleFilter, padFilter, zoomFilter)
 
 	// 使用 FFmpeg 將圖片轉換為 5 秒影片
 	cmd := exec.Command("ffmpeg",

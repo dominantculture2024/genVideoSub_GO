@@ -95,20 +95,76 @@ func generateVideoHandler(c *gin.Context) {
 
 func getStatusHandler(c *gin.Context) {
 	taskId := c.Param("taskId")
-	c.JSON(http.StatusOK, gin.H{"task_id": taskId, "status": "processing"})
+	
+	// 獲取真實的任務狀態
+	task, exists := taskStore.GetTaskStatus(taskId)
+	if !exists {
+		log.Printf("Task not found: %s", taskId)
+		c.JSON(http.StatusNotFound, gin.H{"error": "Task not found", "task_id": taskId})
+		return
+	}
+	
+	// 返回完整的任務狀態信息
+	response := gin.H{
+		"task_id": taskId,
+		"status": task.Status,
+		"progress": task.Progress,
+		"current_step": task.CurrentStep,
+	}
+	
+	// 如果有video_job_id，添加到響應中
+	if task.VideoJobID != "" {
+		response["video_job_id"] = task.VideoJobID
+	}
+	
+	// 如果有subtitle_job_id，添加到響應中
+	if task.SubtitleJobID != "" {
+		response["subtitle_job_id"] = task.SubtitleJobID
+	}
+	
+	// 如果有下載URL，添加到響應中
+	if task.DownloadURL != "" {
+		response["download_url"] = task.DownloadURL
+	}
+	
+	// 如果有錯誤信息，添加到響應中
+	if task.ErrorMessage != "" {
+		response["error_message"] = task.ErrorMessage
+	}
+	
+	c.JSON(http.StatusOK, response)
 }
 
 func downloadHandler(c *gin.Context) {
 	taskId := c.Param("taskId")
 	
-	// 構建字幕視頻文件路徑
-	subtitledVideoPath := filepath.Join("..", "..", "temp", "subtitled", taskId+"_subtitled.mp4")
+	// 獲取任務狀態以找到正確的SubtitleJobID
+	task, exists := taskStore.GetTaskStatus(taskId)
+	if !exists {
+		log.Printf("Task not found: %s", taskId)
+		c.JSON(http.StatusNotFound, gin.H{"error": "Task not found", "task_id": taskId})
+		return
+	}
+	
+	// 使用SubtitleJobID來構建文件路徑
+	subtitleJobID := task.SubtitleJobID
+	if subtitleJobID == "" {
+		log.Printf("No subtitle job ID found for task: %s", taskId)
+		c.JSON(http.StatusNotFound, gin.H{"error": "Subtitle job ID not found", "task_id": taskId})
+		return
+	}
+	
+	// 構建字幕視頻文件路徑 - 使用正確的SubtitleJobID
+	subtitledVideoPath := filepath.Join("..", "subtitle-processor", "temp", "subtitled", subtitleJobID+"_subtitled.mp4")
 	
 	// 檢查文件是否存在
 	if _, err := os.Stat(subtitledVideoPath); os.IsNotExist(err) {
-		c.JSON(http.StatusNotFound, gin.H{"error": "Video file not found"})
+		log.Printf("Video file not found at path: %s (subtitle job ID: %s)", subtitledVideoPath, subtitleJobID)
+		c.JSON(http.StatusNotFound, gin.H{"error": "Video file not found", "path": subtitledVideoPath, "subtitle_job_id": subtitleJobID})
 		return
 	}
+	
+	log.Printf("Serving video file: %s (subtitle job ID: %s)", subtitledVideoPath, subtitleJobID)
 	
 	// 設置響應頭進行文件下載
 	c.Header("Content-Description", "File Transfer")
